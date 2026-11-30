@@ -104,6 +104,9 @@ CATEGORY_EXEMPT_TERMS = [
     "통상", "관세", "수출", "수입", "무역", "종합상사", "공급망", "에너지", "원전", "전력",
     "반도체", "배터리", "조선", "방산", "협정", "FTA",
 ]
+# 수집 단계에서 이미 '사고'+'공장' 교집합으로 걸러진 키워드. 제목에 화재·사망·붕괴가 들어가는 게
+# 정상이므로 사건사고 카테고리 차단을 적용하면 정작 감시 대상 기사가 텔레그램에서 빠진다.
+CATEGORY_BYPASS_KEYWORDS = {"광양", "포항"}
 PENDING_TTL_HOURS = 48  # Pending 큐 TTL (48시간)
 
 # 모니터링 키워드 설정 (단일 진실 공급원)
@@ -1905,7 +1908,7 @@ def process_pending_queue_and_send(pending_queue: dict, sent_cache: set) -> tupl
 
             # 업무와 무관한 카테고리(스포츠·연예·사건사고·증시단타·정치일반·부동산)는 보내지 않는다.
             # 웹 뉴스 목록에는 그대로 남으므로, 필요하면 거기서 확인할 수 있다.
-            cat = None if core else is_irrelevant_category(title)
+            cat = None if core or keyword in CATEGORY_BYPASS_KEYWORDS else is_irrelevant_category(title)
             if cat:
                 print(f"[DEBUG] ⏭️ 무관 카테고리({cat}) - 스킵: {title[:50]}...")
                 sent_cache.add(link)

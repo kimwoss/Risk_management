@@ -75,6 +75,10 @@ jobs:
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
           GH_DATA_TOKEN: ${{ secrets.GH_DATA_TOKEN }}
+          # 개인 중요기사 보고 전용. 수집 단계(standalone_monitor)에는 LLM 키를 노출하지 않도록
+          # 이름을 달리 두고, 보고 단계 실행 시에만 OPEN_API_KEY로 넘긴다.
+          IMPORTANT_OPENAI_KEY: ${{ secrets.OPEN_API_KEY }}
+          IMPORTANT_TELEGRAM_CHAT_ID: ${{ secrets.IMPORTANT_TELEGRAM_CHAT_ID }}
         run: |
           set +e  # 한 라운드가 실패해도 루프는 계속 진행
 
@@ -137,8 +141,10 @@ jobs:
           ITER=0
           PUSH_FAILS=0                         # 연속 push 실패 횟수
           MAX_PUSH_FAILS=3
+          ROUND_SECONDS=200                    # 라운드 시작 간격 (기존 실측 주기 유지 → 네이버 API 사용량 불변)
 
           while [ "$(date +%s)" -lt "$END" ]; do
+            ROUND_START=$(date +%s)
             ITER=$((ITER + 1))
             echo "========================================================"
             echo "[HEARTBEAT] Iteration $ITER  ($(date -u +'%Y-%m-%d %H:%M:%S UTC'))"
@@ -187,10 +193,23 @@ jobs:
               echo "[HEARTBEAT] 변경 없음 - 커밋 스킵"
             fi
 
-            # 다음 라운드까지 대기 (단, 잡 종료 시간이 지났으면 루프 탈출)
+            # 개인 중요기사 AI 보고: 방금 수집한 CSV로 같은 라운드에서 바로 선별·작성·발송.
+            # [2026-11-30] 별도 워크플로(important_news.yml)의 10분 cron이 GitHub에서 거의 발화하지
+            #   않아(11/25~11/30 예약 실행 15회, 간격 최대 9시간 44분) 보고가 수 시간씩 늦고 몰려 왔다.
+            #   상주 루프에서 돌리면 기사 수집 직후 판단된다. 중복 발송은 비공개 저장소의 보고 상태
+            #   파일(발송 전 'sending' 기록, sha 충돌 시 중단)이 막는다.
+            # 시간 상한: 남은 후보는 다음 라운드로 넘겨 수집 주기를 붙잡지 않는다.
+            OPEN_API_KEY="$IMPORTANT_OPENAI_KEY" IMPORTANT_TIME_BUDGET=90 \
+              timeout 150 python daily_briefing.py --important \
+              || echo "[HEARTBEAT] 중요기사 보고 오류/타임아웃($?) - 다음 라운드 계속"
+
+            # 다음 라운드까지 대기 (단, 잡 종료 시간이 지났으면 루프 탈출).
+            # 라운드 작업 시간만큼 빼고 쉬어 시작 간격을 ROUND_SECONDS로 유지한다.
             if [ "$(date +%s)" -lt "$END" ]; then
-              echo "[HEARTBEAT] 다음 라운드까지 180초 대기..."
-              sleep 180
+              WAIT=$(( ROUND_SECONDS - ($(date +%s) - ROUND_START) ))
+              [ "$WAIT" -lt 20 ] && WAIT=20
+              echo "[HEARTBEAT] 다음 라운드까지 ${WAIT}초 대기..."
+              sleep "$WAIT"
             fi
           done
 

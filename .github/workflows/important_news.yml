@@ -11,7 +11,10 @@ on:
       - daily_briefing.py
       - .github/workflows/important_news.yml
   schedule:
-    - cron: '*/10 * * * *'
+    # [2026-11-30] 주 실행은 heartbeat.yml 상주 루프(약 200초마다)로 옮겼다.
+    #   10분 cron은 실제로 거의 발화하지 않았다(5일간 15회). 하트비트가 멈췄을 때만 쓰는 예비.
+    #   겹쳐 돌아도 보고 상태 파일의 sha 충돌로 한쪽이 중단될 뿐 중복 발송은 없다.
+    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:

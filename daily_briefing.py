@@ -890,7 +890,13 @@ def important_main():
                     if r["status"] in ("candidate", "ready", "retry")
                     and datetime.fromisoformat(r["at"]) >= cutoff],
                    key=lambda item: (item[1].get("priority") != "urgent", item[1]["at"]))
+    # Inside the heartbeat loop a cycle must not hold up the next collection round.
+    budget = float(os.getenv("IMPORTANT_TIME_BUDGET", "0") or 0)
+    deadline = time.monotonic() + budget if budget > 0 else None
     for aid, item in queue[:5]:
+        if deadline is not None and time.monotonic() > deadline:
+            print("[important] Time budget reached; remaining queue deferred to next cycle")
+            break
         if item["status"] in ("ready", "retry") and item.get("report_version") != IMPORTANT_REPORT_VERSION:
             item["status"] = "candidate"
             item.pop("message", None)
@@ -1013,6 +1019,25 @@ def important_self_test():
         assert send.call_args.args[0].startswith("[테스트 보고]\n\n")
         _important_sample("key", "token", "123", sample_state, save_sample, "sample1", sample_now)
         send.assert_called_once()
+    import hashlib
+    import itertools
+    budget_state = {"start": (sample_now - timedelta(hours=1)).isoformat(), "setup_test": "sent",
+                    "destination": hashlib.sha256(b"private:123456").hexdigest(),
+                    "articles": {"a1": {"at": sample_now.isoformat(), "status": "candidate", "priority": "urgent",
+                                        "title": "제목", "url": "https://example.com/a1", "media": "매체"}}}
+    with patch.dict(os.environ, {"OPEN_API_KEY": "test", "TELEGRAM_BOT_TOKEN": "test", "GH_DATA_TOKEN": "test",
+                                 "IMPORTANT_TELEGRAM_CHAT_ID": "123456", "IMPORTANT_TIME_BUDGET": "1",
+                                 "GITHUB_EVENT_NAME": "schedule"}), \
+         patch(__name__ + "._important_private_chat", return_value=True), \
+         patch(__name__ + "._important_state_api", return_value=(budget_state, MagicMock())), \
+         patch(__name__ + ".load_news_db", return_value=pd.DataFrame()), \
+         patch("time.monotonic", side_effect=itertools.count(0.0, 10.0)), \
+         patch(__name__ + "._important_extract") as extract, \
+         patch(__name__ + "._important_deliver") as send:
+        important_main()
+        extract.assert_not_called()
+        send.assert_not_called()
+        assert budget_state["articles"]["a1"]["status"] == "candidate"
     print("[important] Offline self-test passed")
 
 

@@ -1,16 +1,16 @@
 {
   "consecutive_failures": 0,
-  "last_success_time": "2026-12-01T21:43:16.183232",
-  "total_runs": 53703,
+  "last_success_time": "2026-12-01T21:46:39.978001",
+  "total_runs": 53704,
   "total_failures": 0,
-  "last_run_time": "2026-12-01T21:43:16.183232",
+  "last_run_time": "2026-12-01T21:46:39.978001",
   "last_success_stats": {
     "articles_collected": 291,
-    "new_articles": 0,
-    "telegram_sent": 0
+    "new_articles": 1,
+    "telegram_sent": 1
   },
   "yesterday_date": "2026-11-30",
   "yesterday_runs": 428,
   "today_date": "2026-12-01",
-  "today_runs": 387
+  "today_runs": 388
 }

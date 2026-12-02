@@ -505,24 +505,75 @@ def _important_id(row):
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
-def _important_llm(key, system, data):
-    from openai import OpenAI
+def _important_retry_delay(headers):
+    from email.utils import parsedate_to_datetime
+    from math import isfinite
+
+    milliseconds = headers.get("retry-after-ms")
+    seconds = headers.get("retry-after")
+    for value, divisor in ((milliseconds, 1000), (seconds, 1)):
+        if value is not None:
+            try:
+                delay = float(value) / divisor
+                if isfinite(delay) and delay >= 0:
+                    return delay
+            except ValueError:
+                pass
+    if seconds:
+        try:
+            retry_at = parsedate_to_datetime(seconds)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _important_llm(key, system, data, *, stage, deadline=None):
+    import re
+    from random import uniform
+    from openai import OpenAI, RateLimitError
+
     editorial = system in (IMPORTANT_REPORT, IMPORTANT_REVIEW)
-    client = OpenAI(api_key=key, timeout=40.0 if editorial else 22.0, max_retries=0)
-    try:
-        result = client.chat.completions.create(
-            model=(os.getenv("IMPORTANT_REPORT_MODEL", "gpt-4o") if editorial
-                   else os.getenv("IMPORTANT_SCREEN_MODEL", "gpt-4o-mini")),
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-            response_format={"type": "json_object"}, temperature=0.15,
-            max_tokens=3600 if editorial else 3200)
-        value = json.loads(result.choices[0].message.content)
-        if not isinstance(value, dict):
-            raise ValueError("invalid model response")
-        return value
-    finally:
-        client.close()
+    model = (os.getenv("IMPORTANT_REPORT_MODEL", "gpt-4o") if editorial
+             else os.getenv("IMPORTANT_SCREEN_MODEL", "gpt-4o-mini"))
+    timeout = 40.0 if editorial else 22.0
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]
+    with OpenAI(api_key=key, timeout=timeout, max_retries=0) as client:
+        for attempt in range(3):
+            try:
+                result = client.chat.completions.create(
+                    model=model, messages=messages, response_format={"type": "json_object"},
+                    temperature=0.15, max_tokens=3600 if editorial else 3200)
+            except RateLimitError as exc:
+                metadata = {"stage": stage, "model": model, "code": exc.code, "type": exc.type,
+                            "request_id": exc.request_id}
+                fields = " ".join(
+                    f"{name}={value}" if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
+                    else f"{name}=-"
+                    for name, value in metadata.items()
+                )
+                print(f"[important] OpenAI status={exc.status_code} {fields}", flush=True)
+                temporary = (exc.type != "insufficient_quota"
+                             and (exc.code in ("rate_limit_exceeded", "slow_down")
+                                  or (exc.code is None and exc.type in (
+                                      "requests", "tokens", "rate_limit_error", "rate_limit_exceeded", "slow_down"))))
+                if not temporary or attempt == 2:
+                    raise
+                delay = _important_retry_delay(exc.response.headers)
+                if delay is None:
+                    delay = 2 ** attempt + uniform(0, 0.5)
+                if delay > 10 or (deadline is not None and time.monotonic() + delay + timeout >= deadline):
+                    print("[important] OpenAI retry deferred to next cycle", flush=True)
+                    raise
+                time.sleep(delay)
+                continue
+            value = json.loads(result.choices[0].message.content)
+            if not isinstance(value, dict):
+                raise ValueError("invalid model response")
+            return value
 
 
 def _important_public_url(url):
@@ -582,14 +633,15 @@ def _important_extract(url):
     return "", "", url
 
 
-def _important_editorial(key, item, title, body, verified, recent, previous=None):
+def _important_editorial(key, item, title, body, verified, recent, previous=None, *, deadline=None):
     evidence = {"article": item, "source_title": title, "body": body,
                 "verified": verified, "recent_reports": recent,
                 "previous_coverage": previous or []}
-    draft = _important_llm(key, IMPORTANT_REPORT, evidence)
+    draft = _important_llm(key, IMPORTANT_REPORT, evidence, stage="draft", deadline=deadline)
     if draft.get("report") is not True:
         return draft
-    return _important_llm(key, IMPORTANT_REVIEW, {**evidence, "draft": draft})
+    return _important_llm(key, IMPORTANT_REVIEW, {**evidence, "draft": draft},
+                          stage="review", deadline=deadline)
 
 
 def _important_clean_title(media, title):
@@ -703,6 +755,24 @@ def _important_deliver(text, token, chat_id):
     return "unknown"
 
 
+def _important_send_report(item, state, save, token, chat_id):
+    # Persist an in-flight marker before sending. An ambiguous send is not auto-retried.
+    item["status"] = "sending"
+    save(state)
+    outcome = _important_deliver(item["message"], token, chat_id)
+    item["status"] = outcome
+    if outcome == "retry":
+        item["send_attempts"] = item.get("send_attempts", 0) + 1
+        if item["send_attempts"] >= 3:
+            item["status"] = "failed"
+    if outcome == "sent":
+        item.pop("message", None)
+        item.pop("summary", None)
+    save(state)
+    print("[important] Delivery:", item["status"])
+    return outcome
+
+
 def _important_private_chat(token, chat_id):
     # Fail closed: do not send AI reports to a group, channel, or shared destination.
     if not chat_id or not chat_id.isascii() or not chat_id.isdecimal() or int(chat_id) <= 0:
@@ -733,7 +803,7 @@ def _important_sample_request():
     return ""
 
 
-def _important_sample(key, token, chat_id, state, save, request_id, now):
+def _important_sample(key, token, chat_id, state, save, request_id, now, *, deadline=None):
     tests = state.setdefault("sample_tests", {})
     if tests.get(request_id) in ("sending", "sent", "unknown"):
         print("[important] Sample already attempted; no duplicate send")
@@ -759,7 +829,8 @@ def _important_sample(key, token, chat_id, state, save, request_id, now):
         raise RuntimeError("No recent direct articles for sample")
     screen = _important_llm(key, IMPORTANT_SCREEN,
                             [{"id": row["id"], "title": row["title"], "summary": row["summary"],
-                              "previous_coverage": _important_previous_coverage(df, row)} for row in rows])
+                              "previous_coverage": _important_previous_coverage(df, row)} for row in rows],
+                            stage="screen", deadline=deadline)
     selected = screen.get("candidates")
     if not isinstance(selected, list):
         raise ValueError("invalid sample screening")
@@ -773,7 +844,8 @@ def _important_sample(key, token, chat_id, state, save, request_id, now):
         title, body, url = _important_extract(item["url"])
         if not body:
             continue
-        result = _important_editorial(key, item, title, body, True, [], _important_previous_coverage(df, item))
+        result = _important_editorial(key, item, title, body, True, [],
+                                      _important_previous_coverage(df, item), deadline=deadline)
         if result.get("report") is not True:
             continue
         message = _important_format(item["media"], title or item["title"], url, result, True)
@@ -812,6 +884,9 @@ def important_main():
     destination = hashlib.sha256(("private:" + chat_id).encode()).hexdigest()
     state, save = _important_state_api(state_token)
     now = datetime.now(KST).replace(tzinfo=None)
+    # Inside the heartbeat loop a cycle must not hold up the next collection round.
+    budget = float(os.getenv("IMPORTANT_TIME_BUDGET", "0") or 0)
+    deadline = time.monotonic() + budget if budget > 0 else None
     if state is None or state.get("destination") != destination:
         # New private recipient: do not replay reports previously intended for a shared chat.
         state = {"start": now.isoformat(), "articles": {}, "setup_test": "pending",
@@ -819,7 +894,8 @@ def important_main():
         save(state)
         print("[important] Private baseline initialized; no historical reports sent")
     if state.get("setup_test") in ("pending", "retry"):
-        probe = _important_llm(key, 'Return only {"ok":true} as a JSON object.', {"test": True})
+        probe = _important_llm(key, 'Return only {"ok":true} as a JSON object.', {"test": True},
+                               stage="probe", deadline=deadline)
         if probe.get("ok") is not True:
             raise ValueError("AI connection test failed")
         print("[important] AI connection verified")
@@ -839,7 +915,7 @@ def important_main():
         return
     sample_request = _important_sample_request()
     if sample_request:
-        _important_sample(key, token, chat_id, state, save, sample_request, now)
+        _important_sample(key, token, chat_id, state, save, sample_request, now, deadline=deadline)
         return
     start = datetime.fromisoformat(state["start"])
     records = state["articles"]
@@ -850,6 +926,30 @@ def important_main():
     for aid, record in list(records.items()):
         if datetime.fromisoformat(record["at"]) < now - timedelta(days=7):
             del records[aid]
+
+    def report_order(item):
+        return item.get("priority") != "urgent", item["at"]
+
+    def budget_exhausted():
+        if deadline is None or time.monotonic() < deadline:
+            return False
+        print("[important] Time budget reached; remaining queue deferred to next cycle")
+        return True
+
+    ready = sorted((item for item in records.values()
+                    if item["status"] in ("ready", "retry")
+                    and item.get("report_version") == IMPORTANT_REPORT_VERSION
+                    and datetime.fromisoformat(item["at"]) >= cutoff), key=report_order)
+    sent = 0
+    delivery_blocked = False
+    for item in ready[:5]:
+        if budget_exhausted():
+            return
+        if _important_send_report(item, state, save, token, chat_id) != "sent":
+            delivery_blocked = True
+            break
+        sent += 1
+
     df = load_news_db()
     needed = ["날짜", "매체명", "검색키워드", "기사제목", "주요기사 요약", "URL"]
     fresh = {}
@@ -873,8 +973,11 @@ def important_main():
         return (not direct, value["at"])
     batch = dict(sorted(fresh.items(), key=order)[:60])
     if batch:
+        if budget_exhausted():
+            return
         screening = _important_llm(key, IMPORTANT_SCREEN,
-                                  [{k: v for k, v in item.items() if k != "url"} for item in batch.values()])
+                                   [{k: v for k, v in item.items() if k != "url"} for item in batch.values()],
+                                   stage="screen", deadline=deadline)
         candidates = screening.get("candidates")
         if not isinstance(candidates, list):
             raise ValueError("invalid screening result")
@@ -884,74 +987,109 @@ def important_main():
             records[aid] = ({**item, "status": "candidate", "priority": chosen[aid]}
                             if aid in chosen else {"at": item["at"], "status": "excluded"})
         save(state)
+    if delivery_blocked:
+        return
     recent = [{"title": r["title"], "event": r.get("event", ""), "intro": r.get("intro", "")}
               for r in records.values() if r["status"] in ("sent", "ready", "sending", "unknown")][-35:]
     queue = sorted([(i, r) for i, r in records.items()
-                    if r["status"] in ("candidate", "ready", "retry")
+                    if (r["status"] == "candidate" or (r["status"] in ("ready", "retry")
+                        and r.get("report_version") != IMPORTANT_REPORT_VERSION))
                     and datetime.fromisoformat(r["at"]) >= cutoff],
-                   key=lambda item: (item[1].get("priority") != "urgent", item[1]["at"]))
-    # Inside the heartbeat loop a cycle must not hold up the next collection round.
-    budget = float(os.getenv("IMPORTANT_TIME_BUDGET", "0") or 0)
-    deadline = time.monotonic() + budget if budget > 0 else None
-    for aid, item in queue[:5]:
-        if deadline is not None and time.monotonic() > deadline:
-            print("[important] Time budget reached; remaining queue deferred to next cycle")
+                   key=lambda item: report_order(item[1]))
+    for aid, item in queue[:5 - sent]:
+        if budget_exhausted():
             break
-        if item["status"] in ("ready", "retry") and item.get("report_version") != IMPORTANT_REPORT_VERSION:
-            item["status"] = "candidate"
-            item.pop("message", None)
-        if item["status"] == "candidate":
-            title, body, url = _important_extract(item["url"])
-            verified = bool(body)
-            if not verified and item["priority"] != "urgent":
-                # Retry extraction later, but avoid repeatedly calling LLM on an inaccessible page.
-                item["attempts"] = item.get("attempts", 0) + 1
-                if item["attempts"] >= 3:
-                    item["status"] = "unverified"
-                save(state)
-                continue
-            result = _important_editorial(key, item, title, body, verified, recent, _important_previous_coverage(df, item))
-            if result.get("report") is False:
-                records[aid] = {"at": item["at"], "status": "excluded"}
-                save(state)
-                continue
-            if result.get("report") is not True:
-                raise ValueError("invalid report decision")
-            actual_title = title or item["title"]
-            message = _important_format(item["media"], actual_title, url if verified else item["url"], result, verified)
-            event = result.get("event")
-            if not message or not isinstance(event, str) or not event.strip():
-                item["quality_attempts"] = item.get("quality_attempts", 0) + 1
-                if item["quality_attempts"] >= 2:
-                    item["status"] = "unverified"
-                save(state)
-                print("[important] Editorial format rejected; not sent")
-                continue
-            if any(r["event"].casefold().strip() == event.casefold().strip() for r in recent):
-                item["status"] = "excluded"
-                save(state)
-                continue
-            item.update(status="ready", message=message, event=event, intro=result["intro"],
-                        report_version=IMPORTANT_REPORT_VERSION)
+        item["status"] = "candidate"
+        item.pop("message", None)
+        title, body, url = _important_extract(item["url"])
+        verified = bool(body)
+        if not verified and item["priority"] != "urgent":
+            # Retry extraction later, but avoid repeatedly calling LLM on an inaccessible page.
+            item["attempts"] = item.get("attempts", 0) + 1
+            if item["attempts"] >= 3:
+                item["status"] = "unverified"
             save(state)
-        # Persist an in-flight marker before sending. An ambiguous send is not auto-retried.
-        item["status"] = "sending"
+            continue
+        result = _important_editorial(key, item, title, body, verified, recent,
+                                      _important_previous_coverage(df, item), deadline=deadline)
+        if result.get("report") is False:
+            records[aid] = {"at": item["at"], "status": "excluded"}
+            save(state)
+            continue
+        if result.get("report") is not True:
+            raise ValueError("invalid report decision")
+        actual_title = title or item["title"]
+        message = _important_format(item["media"], actual_title, url if verified else item["url"], result, verified)
+        event = result.get("event")
+        if not message or not isinstance(event, str) or not event.strip():
+            item["quality_attempts"] = item.get("quality_attempts", 0) + 1
+            if item["quality_attempts"] >= 2:
+                item["status"] = "unverified"
+            save(state)
+            print("[important] Editorial format rejected; not sent")
+            continue
+        if any(r["event"].casefold().strip() == event.casefold().strip() for r in recent):
+            item["status"] = "excluded"
+            save(state)
+            continue
+        item.update(status="ready", message=message, event=event, intro=result["intro"],
+                    report_version=IMPORTANT_REPORT_VERSION)
         save(state)
-        outcome = _important_deliver(item["message"], token, chat_id)
-        item["status"] = outcome
-        if outcome == "retry":
-            item["send_attempts"] = item.get("send_attempts", 0) + 1
-            if item["send_attempts"] >= 3:
-                item["status"] = "failed"
-        if outcome == "sent":
-            recent.append({"title": item["title"], "event": item["event"], "intro": item["intro"]})
-            item.pop("message", None)
-            item.pop("summary", None)
-        save(state)
-        print("[important] Delivery:", item["status"])
-        if outcome != "sent":
+        if _important_send_report(item, state, save, token, chat_id) != "sent":
             break
+        recent.append({"title": item["title"], "event": item["event"], "intro": item["intro"]})
     print("[important] Cycle complete; no report content in public logs")
+
+
+def _important_rate_limit_self_test():
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from unittest.mock import patch
+    import httpx
+    from openai import OpenAI, RateLimitError
+
+    cases = [
+        ("rate_limit_exceeded", "tokens", "0.25", 2, None, True),
+        ("project_spend_limit_exceeded", "insufficient_quota", "0.25", 1, None, False),
+        ("rate_limit_exceeded", "tokens", "30", 1, None, False),
+        ("rate_limit_exceeded", "tokens", "0.25", 1, time.monotonic() + 1, False),
+        ("rate_limit_exceeded", "tokens", None, 3, None, False),
+        (None, None, None, 1, None, False),
+    ]
+    for code, error_type, retry_after, expected_calls, deadline, recover in cases:
+        requests_seen = []
+
+        def respond(request):
+            requests_seen.append(request)
+            if recover and len(requests_seen) == 2:
+                return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+            headers = {"x-request-id": "req_test"}
+            if retry_after is not None:
+                headers["retry-after"] = retry_after
+            return httpx.Response(429, headers=headers, json={
+                "error": {"code": code, "type": error_type, "message": "private error details"},
+            })
+
+        with patch("openai.OpenAI", side_effect=lambda **kw: OpenAI(
+                 **kw, http_client=httpx.Client(transport=httpx.MockTransport(respond)))), \
+             patch("time.sleep") as sleep, redirect_stdout(StringIO()) as log:
+            try:
+                result = _important_llm("test-key", IMPORTANT_SCREEN, {"news": "private article"},
+                                        stage="screen", deadline=deadline)
+                assert recover and result == {"ok": True}
+            except RateLimitError:
+                assert not recover
+        assert len(requests_seen) == expected_calls
+        assert sleep.call_count == expected_calls - 1
+        if recover:
+            sleep.assert_called_once_with(0.25)
+        if expected_calls == 3:
+            assert 1 <= sleep.call_args_list[0].args[0] <= 1.5
+            assert 2 <= sleep.call_args_list[1].args[0] <= 2.5
+        assert "status=429 stage=screen" in log.getvalue()
+        assert "request_id=req_test" in log.getvalue()
+        assert f"code={code or '-'}" in log.getvalue()
+        assert all(value not in log.getvalue() for value in ("private error details", "private article", "test-key"))
 
 
 def important_self_test():
@@ -1021,6 +1159,9 @@ def important_self_test():
         send.assert_called_once()
     import hashlib
     import itertools
+    from openai import RateLimitError
+    import httpx
+    _important_rate_limit_self_test()
     budget_state = {"start": (sample_now - timedelta(hours=1)).isoformat(), "setup_test": "sent",
                     "destination": hashlib.sha256(b"private:123456").hexdigest(),
                     "articles": {"a1": {"at": sample_now.isoformat(), "status": "candidate", "priority": "urgent",
@@ -1038,6 +1179,33 @@ def important_self_test():
         extract.assert_not_called()
         send.assert_not_called()
         assert budget_state["articles"]["a1"]["status"] == "candidate"
+
+    ready = {**budget_state["articles"]["a1"], "status": "ready", "message": "검수 완료 보고",
+             "event": "행사", "intro": "보도입니다", "report_version": IMPORTANT_REPORT_VERSION}
+    budget_state["articles"]["ready"] = ready
+    screen_error = RateLimitError("limited", response=httpx.Response(
+        429, request=httpx.Request("POST", "https://example.com")), body={"code": "rate_limit_exceeded"})
+    saved_statuses = []
+    with patch.dict(os.environ, {"OPEN_API_KEY": "test", "TELEGRAM_BOT_TOKEN": "test", "GH_DATA_TOKEN": "test",
+                                 "IMPORTANT_TELEGRAM_CHAT_ID": "123456", "IMPORTANT_TIME_BUDGET": "0",
+                                 "GITHUB_EVENT_NAME": "schedule"}), \
+         patch(__name__ + "._important_private_chat", return_value=True), \
+         patch(__name__ + "._important_state_api", return_value=(
+             budget_state, lambda state: saved_statuses.append(state["articles"]["ready"]["status"]))), \
+         patch(__name__ + ".load_news_db", return_value=pd.DataFrame([sample_row])), \
+         patch(__name__ + "._important_llm", side_effect=screen_error) as llm, \
+         patch(__name__ + "._important_deliver", return_value="unknown") as send:
+        for _ in range(2):
+            try:
+                important_main()
+                raise AssertionError("screening error suppressed")
+            except RateLimitError:
+                pass
+        send.assert_called_once_with("검수 완료 보고", "test", "123456")
+        assert saved_statuses == ["sending", "unknown"]
+        assert _important_id(sample_row) not in budget_state["articles"]
+        assert budget_state["articles"]["a1"]["status"] == "candidate"
+        assert llm.call_count == 2 and llm.call_args.kwargs["stage"] == "screen"
     print("[important] Offline self-test passed")
 
 

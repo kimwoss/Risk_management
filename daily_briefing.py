@@ -854,6 +854,30 @@ def important_main():
                  "destination": destination}
         save(state)
         print("[important] Private baseline initialized; no historical reports sent")
+    from openai import RateLimitError
+
+    cooldown = state.get("openai_report_cooldown") or {}
+    until = cooldown.get("until_epoch") if isinstance(cooldown, dict) else None
+    if isinstance(until, (int, float)) and 0 < until - time.time() <= 1800:
+        print("[important] report_health=degraded; OpenAI cooldown active; no model request")
+        return
+    try:
+        _important_run(key, token, chat_id, state, save, now)
+    except RateLimitError as exc:
+        cause, _ = _important_rate_limit(exc)
+        seconds = 1800 if cause == "quota" else 900 if cause == "unknown_429" else 0
+        if seconds:
+            state["openai_report_cooldown"] = {"until_epoch": int(time.time()) + seconds, "cause": cause}
+            try:
+                save(state)
+            except Exception as save_exc:
+                print("[important] Cooldown persistence failed:", type(save_exc).__name__)
+            else:
+                print(f"[important] report_health=degraded; OpenAI cooldown started ({seconds}s)")
+        raise
+
+
+def _important_run(key, token, chat_id, state, save, now):
     if state.get("setup_test") in ("pending", "retry"):
         probe = _important_llm(key, 'Return only {"ok":true} as a JSON object.', {"test": True})
         if probe.get("ok") is not True:
@@ -914,6 +938,7 @@ def important_main():
         candidates = screening.get("candidates")
         if not isinstance(candidates, list):
             raise ValueError("invalid screening result")
+        print("[important] report_health=screening_ok")
         chosen = {item["id"]: item["priority"] for item in candidates
                   if isinstance(item, dict) and item.get("id") in batch and item.get("priority") in ("urgent", "major")}
         for aid, item in batch.items():
@@ -1105,6 +1130,46 @@ def important_self_test():
             assert client.chat.completions.create.call_count == calls, name
             assert sleep.call_count == waits, name
             client.close.assert_called_once()
+    import copy
+    cooldown_state = {"start": sample_now.isoformat(), "setup_test": "sent",
+                      "destination": hashlib.sha256(b"private:123456").hexdigest(), "articles": {}}
+    saves = []
+    with patch.dict(sys.modules, {"openai": SimpleNamespace(RateLimitError=FakeRateLimit)}), \
+         patch.dict(os.environ, {"OPEN_API_KEY": "test", "TELEGRAM_BOT_TOKEN": "test",
+                                 "IMPORTANT_TELEGRAM_CHAT_ID": "123456", "GH_DATA_TOKEN": "test"}), \
+         patch(__name__ + "._important_private_chat", return_value=True), \
+         patch(__name__ + "._important_state_api") as api, patch(__name__ + "._important_run") as run, \
+         patch(__name__ + "._important_deliver") as send, patch("time.time", return_value=1000) as clock:
+        api.side_effect = lambda _: (copy.deepcopy(saves[-1] if saves else cooldown_state),
+                                     lambda state: saves.append(copy.deepcopy(state)))
+        run.side_effect = FakeRateLimit(None)
+        try:
+            important_main()
+        except FakeRateLimit:
+            pass
+        else:
+            raise AssertionError("first unknown 429 must be visible as a failure")
+        assert saves[-1]["openai_report_cooldown"] == {"until_epoch": 1900, "cause": "unknown_429"}
+        assert saves[-1]["articles"] == {}
+        clock.return_value = 1200
+        important_main()
+        run.assert_called_once()
+        assert len(saves) == 1
+        clock.return_value = 1900
+        run.side_effect = FakeRateLimit("insufficient_quota")
+        try:
+            important_main()
+        except FakeRateLimit:
+            pass
+        else:
+            raise AssertionError("quota failure after cooldown must be visible")
+        assert run.call_count == 2
+        assert saves[-1]["openai_report_cooldown"] == {"until_epoch": 3700, "cause": "quota"}
+        clock.return_value = 3700
+        run.side_effect = None
+        important_main()
+        assert run.call_count == 3
+        send.assert_not_called()
     print("[important] Offline self-test passed")
 
 

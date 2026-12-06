@@ -505,18 +505,54 @@ def _important_id(row):
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
+def _important_rate_limit(exc):
+    """Classify only known API codes; do not log raw bodies or response headers."""
+    code = getattr(exc, "code", None)
+    if code in ("insufficient_quota", "billing_hard_limit_reached"):
+        return "quota", None
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", {})
+    if code != "rate_limit_exceeded" and not (code is None and "retry-after" in headers):
+        return "unknown_429", None
+    try:
+        if "retry-after-ms" in headers:
+            delay = float(headers["retry-after-ms"]) / 1000
+        elif "retry-after" in headers:
+            delay = float(headers["retry-after"])
+        else:
+            delay = 2.0
+    except (ValueError, TypeError):
+        # Do not retry earlier than an unparsed server instruction.
+        return "request_rate", None
+    return "request_rate", max(1.0, delay) if 0 <= delay <= 4.0 else None
+
+
 def _important_llm(key, system, data):
-    from openai import OpenAI
+    from openai import OpenAI, RateLimitError
     editorial = system in (IMPORTANT_REPORT, IMPORTANT_REVIEW)
+    stage = ("screen" if system == IMPORTANT_SCREEN else "draft" if system == IMPORTANT_REPORT
+             else "review" if system == IMPORTANT_REVIEW else "setup")
+    model = (os.getenv("IMPORTANT_REPORT_MODEL", "gpt-4o") if editorial
+             else os.getenv("IMPORTANT_SCREEN_MODEL", "gpt-4o-mini"))
     client = OpenAI(api_key=key, timeout=40.0 if editorial else 22.0, max_retries=0)
     try:
-        result = client.chat.completions.create(
-            model=(os.getenv("IMPORTANT_REPORT_MODEL", "gpt-4o") if editorial
-                   else os.getenv("IMPORTANT_SCREEN_MODEL", "gpt-4o-mini")),
-            messages=[{"role": "system", "content": system},
-                      {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-            response_format={"type": "json_object"}, temperature=0.15,
-            max_tokens=3600 if editorial else 3200)
+        for attempt in range(2):
+            try:
+                result = client.chat.completions.create(
+                    model=model, messages=[{"role": "system", "content": system},
+                                          {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
+                    response_format={"type": "json_object"}, temperature=0.15,
+                    max_tokens=3600 if editorial else 3200)
+                break
+            except RateLimitError as exc:
+                cause, delay = _important_rate_limit(exc)
+                # In the collection heartbeat, defer to the next cycle instead of consuming another full request.
+                budget = float(os.getenv("IMPORTANT_TIME_BUDGET", "0") or 0)
+                retry = attempt == 0 and delay is not None and budget <= 0
+                print(f"[important] OpenAI 429 stage={stage} cause={cause} action={'retry_once' if retry else 'stop'}")
+                if not retry:
+                    raise
+                time.sleep(delay)
         value = json.loads(result.choices[0].message.content)
         if not isinstance(value, dict):
             raise ValueError("invalid model response")
@@ -1038,6 +1074,37 @@ def important_self_test():
         extract.assert_not_called()
         send.assert_not_called()
         assert budget_state["articles"]["a1"]["status"] == "candidate"
+    # Exercise the real LLM wrapper without an API key, network, or delivery.
+    import sys
+    from types import SimpleNamespace
+    class FakeRateLimit(Exception):
+        def __init__(self, code, headers=None):
+            self.code = code
+            self.response = SimpleNamespace(headers=headers or {})
+
+    ok = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok":true}'))])
+    cases = [
+        ("transient", [FakeRateLimit("rate_limit_exceeded", {"retry-after": "2"}), ok], "0", 2, 1, True),
+        ("quota", [FakeRateLimit("insufficient_quota"), ok], "0", 1, 0, False),
+        ("long", [FakeRateLimit("rate_limit_exceeded", {"retry-after": "60"}), ok], "0", 1, 0, False),
+        ("unknown", [FakeRateLimit(None), ok], "0", 1, 0, False),
+        ("bounded", [FakeRateLimit("rate_limit_exceeded"), FakeRateLimit("rate_limit_exceeded")], "0", 2, 1, False),
+        ("heartbeat", [FakeRateLimit("rate_limit_exceeded"), ok], "15", 1, 0, False),
+    ]
+    for name, effects, budget, calls, waits, succeeds in cases:
+        client = MagicMock()
+        client.chat.completions.create.side_effect = effects
+        with patch.dict(sys.modules, {"openai": SimpleNamespace(OpenAI=lambda **_: client, RateLimitError=FakeRateLimit)}), \
+             patch.dict(os.environ, {"IMPORTANT_TIME_BUDGET": budget}), patch("time.sleep") as sleep:
+            try:
+                assert _important_llm("fake", IMPORTANT_SCREEN, []) == {"ok": True}
+            except FakeRateLimit:
+                assert not succeeds, name
+            else:
+                assert succeeds, name
+            assert client.chat.completions.create.call_count == calls, name
+            assert sleep.call_count == waits, name
+            client.close.assert_called_once()
     print("[important] Offline self-test passed")
 
 

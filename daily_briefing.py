@@ -508,7 +508,12 @@ def _important_id(row):
 def _important_rate_limit(exc):
     """Classify only known API codes; do not log raw bodies or response headers."""
     code = getattr(exc, "code", None)
-    if code in ("insufficient_quota", "billing_hard_limit_reached"):
+    error_type = getattr(exc, "type", None)
+    message = str(getattr(exc, "message", "")).casefold()
+    if (code in ("insufficient_quota", "billing_hard_limit_reached")
+            or error_type in ("insufficient_quota", "billing_hard_limit_reached")
+            or "you exceeded your current quota" in message
+            or "check your plan and billing details" in message):
         return "quota", None
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", {})
@@ -877,7 +882,36 @@ def important_main():
         raise
 
 
+def _important_screen_with_alternate(key, alternate, rows):
+    from openai import APIError, RateLimitError
+
+    try:
+        return _important_llm(key, IMPORTANT_SCREEN, rows), key
+    except RateLimitError as primary_exc:
+        if not alternate or alternate == key:
+            print("[important] Alternate screening credential unavailable")
+            raise
+        print("[important] Trying existing alternate screening credential once")
+        try:
+            result = _important_llm(alternate, IMPORTANT_SCREEN, rows)
+        except RateLimitError:
+            print("[important] Alternate screening credential also rate limited")
+            raise
+        except APIError as exc:
+            print("[important] Alternate screening credential request failed:", type(exc).__name__)
+            raise primary_exc from None
+        print("[important] Alternate screening credential responded")
+        return result, alternate
+
+
 def _important_run(key, token, chat_id, state, save, now):
+    primary = os.getenv("OPEN_API_KEY")
+    alternate = os.getenv("OPENAI_API_KEY") if primary == key else None
+    if alternate == key:
+        alternate = None
+    preferred_until = state.get("openai_alternate_until_epoch")
+    if alternate and isinstance(preferred_until, (int, float)) and 0 < preferred_until - time.time() <= 3600:
+        key, alternate = alternate, None
     if state.get("setup_test") in ("pending", "retry"):
         probe = _important_llm(key, 'Return only {"ok":true} as a JSON object.', {"test": True})
         if probe.get("ok") is not True:
@@ -933,11 +967,14 @@ def _important_run(key, token, chat_id, state, save, now):
         return (not direct, value["at"])
     batch = dict(sorted(fresh.items(), key=order)[:60])
     if batch:
-        screening = _important_llm(key, IMPORTANT_SCREEN,
-                                  [{k: v for k, v in item.items() if k != "url"} for item in batch.values()])
+        screening, selected_key = _important_screen_with_alternate(
+            key, alternate, [{k: v for k, v in item.items() if k != "url"} for item in batch.values()])
         candidates = screening.get("candidates")
         if not isinstance(candidates, list):
             raise ValueError("invalid screening result")
+        if selected_key != key:
+            state["openai_alternate_until_epoch"] = int(time.time()) + 3600
+            key = selected_key
         print("[important] report_health=screening_ok")
         chosen = {item["id"]: item["priority"] for item in candidates
                   if isinstance(item, dict) and item.get("id") in batch and item.get("priority") in ("urgent", "major")}
@@ -1170,6 +1207,22 @@ def important_self_test():
         important_main()
         assert run.call_count == 3
         send.assert_not_called()
+    with patch.dict(sys.modules, {"openai": SimpleNamespace(APIError=Exception, RateLimitError=FakeRateLimit)}), \
+         patch(__name__ + "._important_llm", side_effect=[FakeRateLimit(None), {"candidates": []}]) as llm:
+        assert _important_screen_with_alternate("primary", "alternate", []) == ({"candidates": []}, "alternate")
+        assert [c.args[0] for c in llm.call_args_list] == ["primary", "alternate"]
+    with patch.dict(sys.modules, {"openai": SimpleNamespace(APIError=Exception, RateLimitError=FakeRateLimit)}), \
+         patch(__name__ + "._important_llm", side_effect=FakeRateLimit(None)) as llm:
+        for fallback, expected in (("primary", 1), (None, 1), ("alternate", 2)):
+            llm.reset_mock()
+            try:
+                _important_screen_with_alternate("primary", fallback, [])
+            except FakeRateLimit:
+                assert llm.call_count == expected
+            else:
+                raise AssertionError("expected 429 failure")
+    assert _important_rate_limit(SimpleNamespace(code=None, type="insufficient_quota")) == ("quota", None)
+    assert _important_rate_limit(SimpleNamespace(code=None, message="You exceeded your current quota")) == ("quota", None)
     print("[important] Offline self-test passed")
 
 

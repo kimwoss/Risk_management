@@ -1,0 +1,76 @@
+name: Purge bot data history (one-off)
+
+# [2026-12-08] 일회성. 봇 상태 파일이 main 이력에 6.2만 커밋분 쌓여 저장소가 8GB가 됐다.
+#   bot-data 브랜치로 이전한 뒤, 과거 이력에서 그 파일들을 지운 저장소를 번들로 만든다.
+#   (GITHUB_TOKEN은 워크플로 파일이 들어 있는 이력을 push할 수 없어, push는 로컬에서 한다.)
+#   이력 정리를 마치면 이 워크플로는 삭제한다.
+
+on:
+  workflow_dispatch:
+    inputs:
+      extra_paths:
+        description: '추가로 이력에서 지울 경로(공백 구분, 선택)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  purge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Install git-filter-repo
+        run: pip install git-filter-repo
+
+      - name: Mirror clone (branches only)
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          df -h .
+          git clone --mirror "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" repo.git
+          cd repo.git
+          # PR 참조 등은 로컬에서 push할 수 없으므로 제외, bot-data는 그 파일들이 본체라 제외
+          git for-each-ref --format='%(refname)' | grep -v '^refs/heads/' | while read r; do git update-ref -d "$r"; done
+          git update-ref -d refs/heads/bot-data 2>/dev/null || true
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads > ../old-refs.txt
+          cat ../old-refs.txt
+          echo "commits: $(git rev-list --count --branches)"
+          du -sh .
+
+      - name: Analyze (largest paths before purge)
+        run: |
+          cd repo.git
+          git filter-repo --analyze --force
+          head -40 filter-repo/analysis/path-all-sizes.txt
+
+      - name: Remove bot data files from all history
+        env:
+          EXTRA_PATHS: ${{ github.event.inputs.extra_paths }}
+        run: |
+          cd repo.git
+          ARGS=""
+          for p in data/news_monitor.csv data/sent_articles_cache.json data/pending_articles.json \
+                   data/sent_titles.json data/api_usage.json data/run_status.json data/daily_stats.json \
+                   data/monitoring_log.jsonl data/monitor_state.json data/system_status.json $EXTRA_PATHS; do
+            ARGS="$ARGS --path $p"
+          done
+          git filter-repo --force --invert-paths $ARGS
+          git for-each-ref --format='%(objectname) %(refname)' refs/heads > ../new-refs.txt
+          cat ../new-refs.txt
+          echo "commits: $(git rev-list --count --branches)"
+          git count-objects -vH
+          git bundle create ../purged.bundle --branches
+          ls -lh ../purged.bundle
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: purged-history
+          path: |
+            purged.bundle
+            old-refs.txt
+            new-refs.txt
+          retention-days: 3
+          compression-level: 0

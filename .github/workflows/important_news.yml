@@ -50,8 +50,9 @@ jobs:
       - run: pip install requests pandas python-dotenv beautifulsoup4 openai==1.99.1
       - name: Refresh existing news data
         run: |
-          git fetch origin main
-          git checkout origin/main -- data/news_monitor.csv
+          # [2026-12-08] 봇 상태 파일은 bot-data 브랜치에 있다
+          source scripts/bot_data.sh
+          bot_data_pull data/news_monitor.csv
       - name: Select and deliver reports
         env:
           OPEN_API_KEY: ${{ secrets.OPEN_API_KEY }}

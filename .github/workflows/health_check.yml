@@ -34,9 +34,14 @@ jobs:
           WARNINGS=""
           STATUS="healthy"
 
+          # [2026-12-08] 봇 상태 파일은 bot-data 브랜치(커밋 1개)에 있다.
+          #   그 커밋 시각 = 수집 루프가 마지막으로 상태를 기록한 시각.
+          source scripts/bot_data.sh
+          bot_data_pull || echo "⚠️ bot-data 조회 실패"
+
           # 1. 뉴스 DB 최종 업데이트 시간 확인
-          if [ -f "data/news_monitor.csv" ]; then
-            last_commit_timestamp=$(git log -1 --format=%ct data/news_monitor.csv)
+          if [ -f "data/news_monitor.csv" ] && git rev-parse -q --verify "$BOT_DATA_REF" >/dev/null; then
+            last_commit_timestamp=$(git log -1 --format=%ct "$BOT_DATA_REF")
             current_timestamp=$(date +%s)
             time_diff=$((current_timestamp - last_commit_timestamp))
             hours_since_update=$((time_diff / 3600))
@@ -122,9 +127,8 @@ jobs:
 
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add data/system_status.json
-          git commit -m "Update system status - $(date -u +'%Y-%m-%d %H:%M:%S UTC')" || echo "No changes"
-          git push || echo "Push failed (non-critical)"
+          source scripts/bot_data.sh
+          bot_data_push data/system_status.json || echo "Push failed (non-critical)"
 
       - name: Send critical alert
         if: failure()

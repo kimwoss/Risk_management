@@ -9,6 +9,7 @@ from datetime import datetime
 
 # 공통 모듈 import
 from news_collector import (
+    BOT_DATA_BRANCH,
     KEYWORDS,
     EXCLUDE_KEYWORDS,
     KEYWORD_PRIORITY_OVERRIDE,
@@ -237,7 +238,7 @@ def apply_keyword_filters(df: pd.DataFrame, keyword: str) -> pd.DataFrame:
 
 
 def _sync_state_to_github(sent_cache: set, pending_queue: dict) -> bool:
-    """발송 이력(sent_cache)·pending을 GitHub Contents API로 origin/main에 반영한다.
+    """발송 이력(sent_cache)·pending을 GitHub Contents API로 bot-data 브랜치에 반영한다.
 
     [중복 재전송 근본 해결]
     Streamlit Cloud는 로컬 파일시스템이 휘발성이라, 발송(텔레그램) 성공 뒤에도 sent_cache가
@@ -291,7 +292,7 @@ def _sync_state_to_github(sent_cache: set, pending_queue: dict) -> bool:
     def _get(path):
         r = requests.get(
             f"https://api.github.com/repos/{REPO}/contents/{path}",
-            headers=headers, params={"ref": "main"}, timeout=20,
+            headers=headers, params={"ref": BOT_DATA_BRANCH}, timeout=20,
         )
         if r.status_code == 200:
             j = r.json()
@@ -302,7 +303,7 @@ def _sync_state_to_github(sent_cache: set, pending_queue: dict) -> bool:
 
     def _put(path, content_bytes, sha, msg):
         payload = {
-            "message": msg, "branch": "main",
+            "message": msg, "branch": BOT_DATA_BRANCH,
             "content": base64.b64encode(content_bytes).decode(),
         }
         if sha:
@@ -428,22 +429,24 @@ def main(send_telegram: bool = None):
         safe_print(f"[MONITOR] Pending 큐 로드 완료: {len(pending_queue)}건")
 
         # ── 전송 직전 캐시 갱신 ──────────────────────────────────────────────
-        # 동시 실행(race condition) 방지: git remote에서 최신 sent_cache를 가져와
-        # 로컬과 union 병합한 뒤 저장한다. 이렇게 하면 다른 job이 직전에 커밋한
+        # 동시 실행(race condition) 방지: 원격 bot-data 브랜치에서 최신 sent_cache를 가져와
+        # 로컬과 union 병합한 뒤 저장한다. 이렇게 하면 다른 job이 직전에 push한
         # 발송 이력이 반영되어 동일 기사가 중복 전송되는 것을 막는다.
         try:
             import subprocess
+            remote_ref = f"refs/remotes/origin/{BOT_DATA_BRANCH}"
             fetch_result = subprocess.run(
-                ["git", "fetch", "origin", "main"],
+                ["git", "fetch", "-q", "--no-tags", "--depth=1", "origin",
+                 f"+refs/heads/{BOT_DATA_BRANCH}:{remote_ref}"],
                 capture_output=True, text=True, timeout=30
             )
             if fetch_result.returncode == 0:
-                subprocess.run(
-                    ["git", "checkout", "origin/main", "--",
-                     "data/sent_articles_cache.json",
-                     "data/pending_articles.json"],
-                    capture_output=True, text=True, timeout=15
-                )
+                for _path in ("data/sent_articles_cache.json", "data/pending_articles.json"):
+                    _shown = subprocess.run(["git", "show", f"{remote_ref}:{_path}"],
+                                            capture_output=True, timeout=15)
+                    if _shown.returncode == 0:
+                        with open(_path, "wb") as _fh:
+                            _fh.write(_shown.stdout)
                 remote_sent = load_sent_cache()
                 remote_pending = load_pending_queue()
 

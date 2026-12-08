@@ -62,6 +62,8 @@ MAX_SENT_CACHE = 10000  # 캐시 크기 제한 (약 4-5일분 커버, 기존 500
 MAX_API_CALLS_PER_DAY = 25000  # 네이버 API 일일 할당량
 API_QUOTA_WARNING_THRESHOLD = 20000  # 80% 도달 시 경고 (25000의 80%)
 MAX_PENDING_RETRY = 5  # Pending 큐 최대 재시도 횟수
+# 봇 상태 파일(발송 이력·기사 DB 등)이 있는 브랜치. main에 두면 저장소가 끝없이 커진다(scripts/bot_data.sh 참고).
+BOT_DATA_BRANCH = os.getenv("BOT_DATA_BRANCH", "bot-data")
 
 # 같은 사건 중복 발송 차단 (자세한 경위는 _title_key 참고)
 SENT_TITLES_FILE = os.path.join(DATA_FOLDER, "sent_titles.json")
@@ -1626,7 +1628,7 @@ def merge_remote_sent_cache(sent_cache: set) -> set:
     실패해도 기존 캐시로 진행 (기능 저하 없음, 중복 방지만 약화)."""
     try:
         repo = os.getenv("GH_REPO", "kimwoss/Risk_management")
-        url = f"https://raw.githubusercontent.com/{repo}/main/data/sent_articles_cache.json?t={int(time.time())}"
+        url = f"https://raw.githubusercontent.com/{repo}/{BOT_DATA_BRANCH}/data/sent_articles_cache.json?t={int(time.time())}"
         r = requests.get(url, timeout=8)
         if r.status_code == 200:
             data = r.json()

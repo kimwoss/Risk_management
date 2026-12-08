@@ -27,8 +27,9 @@ jobs:
 
       - name: Pull latest data
         run: |
-          git fetch origin main
-          git checkout origin/main -- data/
+          # [2026-12-08] 봇 상태 파일은 bot-data 브랜치에 있다
+          source scripts/bot_data.sh
+          bot_data_pull
           echo "Data refreshed at: $(date -u +'%Y-%m-%d %H:%M:%S UTC')"
 
       - name: Send daily briefing

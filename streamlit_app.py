@@ -13,6 +13,7 @@ import threading
 
 # 공통 뉴스 수집 모듈 import
 from news_collector import (
+    BOT_DATA_BRANCH,
     KEYWORDS,
     EXCLUDE_KEYWORDS,
     MAX_ITEMS_PER_RUN,
@@ -1761,7 +1762,7 @@ def load_news_db(force_refresh: bool = False) -> pd.DataFrame:
     Args:
         force_refresh: True면 로컬 파일 캐시를 무시하고 GitHub에서 강제 로드
     """
-    GITHUB_RAW_URL = "https://raw.githubusercontent.com/kimwoss/Risk_management/main/data/news_monitor.csv"
+    GITHUB_RAW_URL = f"https://raw.githubusercontent.com/kimwoss/Risk_management/{BOT_DATA_BRANCH}/data/news_monitor.csv"
 
     def _read_local() -> pd.DataFrame | None:
         """로컬 파일 읽기. 없거나 실패 시 None 반환."""
@@ -1810,7 +1811,7 @@ def load_news_db(force_refresh: bool = False) -> pd.DataFrame:
                     headers={"Authorization": f"Bearer {token}",
                              "Accept": "application/vnd.github.raw",
                              "X-GitHub-Api-Version": "2022-11-28"},
-                    params={"ref": "main"}, timeout=12,
+                    params={"ref": BOT_DATA_BRANCH}, timeout=12,
                 )
                 if r.status_code == 200:
                     df = pd.read_csv(StringIO(r.text), encoding="utf-8")

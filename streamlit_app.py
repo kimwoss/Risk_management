@@ -4401,8 +4401,9 @@ def page_news_monitor():
                         st.caption("✅ 공유 완료")
 
     else:
-        df_table = df_show[["날짜","매체명","검색키워드","기사제목","주요기사 요약","URL"]].rename(columns={
-            "날짜":"📅 발행일시","매체명":"📰 언론사","검색키워드":"🔍 키워드","기사제목":"📰 제목","주요기사 요약":"📝 요약","URL":"🔗 링크"
+        # [2026-12-28] 요약 열 삭제 - 잘 보지 않는 항목이라 표에서 뺐다(카드형 뷰·CSV에는 남아 있음).
+        df_table = df_show[["날짜","매체명","검색키워드","기사제목","URL"]].rename(columns={
+            "날짜":"📅 발행일시","매체명":"📰 언론사","검색키워드":"🔍 키워드","기사제목":"📰 제목","URL":"🔗 링크"
         })
         st.dataframe(
             df_table,
@@ -4410,7 +4411,6 @@ def page_news_monitor():
             height=min(700, 44 + max(len(df_table), 12)*35),
             column_config={
                 "🔗 링크": st.column_config.LinkColumn("🔗 링크", help="기사 원문 링크", display_text="기사보기"),
-                "📝 요약": st.column_config.TextColumn("📝 요약", help="기사 요약", max_chars=100)
             }
         )
 

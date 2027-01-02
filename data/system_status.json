@@ -1,0 +1,9 @@
+{
+  "last_check": "2027-01-02 04:56:24 UTC",
+  "status": "healthy",
+  "checks": {
+    "news_db_updated": true,
+    "cache_exists": true,
+    "api_usage_tracked": true
+  }
+}
